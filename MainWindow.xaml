@@ -45,7 +45,7 @@
                 <StackPanel>
                     <TextBlock Text="Opcije prikaza" FontWeight="SemiBold" Margin="0,0,0,4"/>
                     <CheckBox x:Name="ChkScreenOff" Content="Ugasi ekran telefona"/>
-                    <CheckBox x:Name="ChkStayAwake" Content="Ne dozvoli telefonu da zaspi" ToolTip="Dok scrcpy radi, vreme gašenja ekrana telefona se produžava; po zatvaranju se vraća staro."/>
+                    <CheckBox x:Name="ChkStayAwake" Content="Ne dozvoli telefonu da zaspi" ToolTip="Dok scrcpy radi, ekran telefona se gasi tek posle 30 min; kad se scrcpy zatvori, vraća se staro vreme (to radi sam scrcpy)."/>
                     <CheckBox x:Name="ChkNoAudio" Content="Bez zvuka"/>
                     <CheckBox x:Name="ChkOnTop" Content="Uvek iznad ostalih prozora"/>
                     <CheckBox x:Name="ChkFullscreen" Content="Ceo ekran"/>

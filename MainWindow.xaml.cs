@@ -296,7 +296,8 @@ public partial class MainWindow : Window
                 Status(await Phone.UnlockAsync(Adb, serial, _s));
             }
 
-            if (_s.StayAwake) await KeepAwakeAsync(serial, d.Key);
+            // Vreme gašenja ekrana sada menja sam scrcpy (--screen-off-timeout) i vraća staro pri izlasku,
+            // čak i kad veza pukne. Ranije je ScrcpyZ to radio sam i ponekad "zapamtio" pogrešnu vrednost.
 
             started = Launch(serial, d.Name, d.Key);
         }
@@ -424,6 +425,12 @@ public partial class MainWindow : Window
     async Task RestoreTimeoutAsync(string? serial = null)
     {
         if (_s.SavedTimeoutKey == null || _s.SavedTimeoutValue == null) return;
+        // Stare verzije su ponekad zapamtile već produženo vreme (10 min i više) kao "originalno" — to ne vraćaj.
+        if (!long.TryParse(_s.SavedTimeoutValue, out var ms) || ms >= 600_000)
+        {
+            _s.SavedTimeoutKey = null; _s.SavedTimeoutValue = null; _s.Save();
+            return;
+        }
         serial ??= _devices.FirstOrDefault(d => d.Key == _s.SavedTimeoutKey && d.State == "device")?.Serial;
         if (serial == null) return; // telefon trenutno nije povezan — vratiće se kasnije
         await Phone.SetScreenTimeoutAsync(Adb, serial, _s.SavedTimeoutValue);
@@ -569,7 +576,12 @@ public partial class MainWindow : Window
     {
         var a = new List<string>();
         if (_s.ScreenOff) a.Add("--turn-screen-off");
-        if (_s.StayAwake) a.Add("--stay-awake");
+        if (_s.StayAwake)
+        {
+            a.Add("--stay-awake");                       // radi samo dok je telefon na punjaču/USB-u
+            if (!_s.Extra.Contains("--screen-off-timeout"))
+                a.Add("--screen-off-timeout=1800");      // 30 min dok scrcpy radi; scrcpy vraća staro pri izlasku
+        }
         if (_s.NoAudio) a.Add("--no-audio");
         if (_s.OnTop) a.Add("--always-on-top");
         if (_s.Fullscreen) a.Add("--fullscreen");
