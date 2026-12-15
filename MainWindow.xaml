@@ -97,6 +97,8 @@
                     ToolTip="Probudi i otključaj izabrani telefon"/>
             <Button Content="Ugasi ekran" Style="{StaticResource Btn}" Click="BtnScreenOff_Click"
                     ToolTip="Ugasi ekran telefona, prikaz u scrcpy-ju ostaje (Alt+O)"/>
+            <Button Content="Dnevnik" Style="{StaticResource Btn}" Click="BtnLog_Click"
+                    ToolTip="Otvori dnevnik rada (log.txt) — šta je ScrcpyZ pokušao i zašto nije uspelo"/>
             <Button x:Name="BtnConnect" DockPanel.Dock="Right" Content="Poveži" Style="{StaticResource Primary}"
                     Click="BtnConnect_Click"/>
         </DockPanel>

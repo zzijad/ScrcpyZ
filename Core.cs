@@ -34,6 +34,39 @@ public class DeviceInfo
     public string Signature => $"{Key}|{Name}|{Serial}|{Address}|{IsUsb}|{State}|{IsFavorite}";
 }
 
+/// <summary>Telefon sa kojim je ScrcpyZ već bio povezan — po ovome ga nalazi i bez mDNS-a.</summary>
+public class KnownPhone
+{
+    public string? Name { get; set; }
+    public string? Mac { get; set; }      // Wi-Fi MAC telefona (iz ARP tabele računara)
+    public string? LastIp { get; set; }
+    public int LastPort { get; set; }
+}
+
+/// <summary>Dnevnik rada: %AppData%\ScrcpyZ\log.txt (za traženje grešaka).</summary>
+public static class Log
+{
+    public static readonly string FilePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScrcpyZ", "log.txt");
+    static readonly object Gate = new();
+
+    public static void Write(string text)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+                var fi = new FileInfo(FilePath);
+                if (fi.Exists && fi.Length > 512 * 1024)
+                    File.Move(FilePath, FilePath + ".old", true);
+                File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {text}{Environment.NewLine}");
+            }
+        }
+        catch { }
+    }
+}
+
 public class Settings
 {
     public string? ScrcpyFolder { get; set; }
@@ -52,6 +85,7 @@ public class Settings
     public bool TrayAfterConnect { get; set; } = true; // posle pokretanja scrcpy-ja sakrij ScrcpyZ u tray
     public bool FixedPort { get; set; } = true;        // prebaci telefon na port 5555 i traži ga po mreži (bez mDNS-a)
     public string? LastAddress { get; set; }           // poslednja adresa omiljenog telefona (IP:port)
+    public Dictionary<string, KnownPhone> Known { get; set; } = new(); // telefoni sa kojima je ScrcpyZ već radio
     public string LockType { get; set; } = "pin";   // "pin" ili "pattern"
     public string? PatternProtected { get; set; }    // šablon kao niz tačaka 1-9, šifrovan
     public double GridCenterX { get; set; } = 0.50;  // srednja kolona tačaka, udeo širine ekrana
@@ -354,7 +388,7 @@ public static class NetFinder
     public const int Port = 5555;
     const int MaxHosts = 4096;   // najviše /20 mreža
 
-    static IEnumerable<IPAddress> LocalHosts()
+    public static IEnumerable<IPAddress> LocalHosts()
     {
         var seen = new HashSet<uint>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -378,7 +412,7 @@ public static class NetFinder
     static uint ToUint(IPAddress a) { var b = a.GetAddressBytes(); return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]); }
     static IPAddress FromUint(uint v) => new(new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v });
 
-    static async Task<bool> PortOpenAsync(IPAddress ip, int port, int timeoutMs)
+    public static async Task<bool> PortOpenAsync(IPAddress ip, int port, int timeoutMs)
     {
         using var c = new TcpClient();
         using var cts = new CancellationTokenSource(timeoutMs);
@@ -411,5 +445,76 @@ public static class NetFinder
         return parts.Length == 2 && IPAddress.TryParse(parts[0], out var ip) && int.TryParse(parts[1], out var port)
             ? PortOpenAsync(ip, port, timeoutMs)
             : Task.FromResult(false);
+    }
+}
+
+/// <summary>
+/// Nalaženje telefona po MAC adresi (radi i kad mreža blokira mDNS i kad se promene IP i port):
+/// MAC → IP iz ARP tabele (posle "ping" provere mreže) → otvoreni portovi na toj IP adresi.
+/// </summary>
+public static class MacFinder
+{
+    static readonly Regex ArpLine = new(@"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})");
+
+    public static string NormMac(string mac) => mac.Replace('-', ':').ToLowerInvariant();
+
+    /// <summary>ARP tabela računara: MAC → IP.</summary>
+    public static async Task<Dictionary<string, string>> ReadArpAsync()
+    {
+        var map = new Dictionary<string, string>();
+        var r = await Proc.RunAsync("arp", "-a", 8000);
+        foreach (Match m in ArpLine.Matches(r))
+        {
+            var mac = NormMac(m.Groups[2].Value);
+            if (mac == "ff:ff:ff:ff:ff:ff" || mac.StartsWith("01:00:5e")) continue;
+            map[mac] = m.Groups[1].Value;
+        }
+        return map;
+    }
+
+    public static async Task<string?> MacOfAsync(string ip)
+    {
+        var arp = await ReadArpAsync();
+        var hit = arp.FirstOrDefault(kv => kv.Value == ip);
+        if (hit.Key != null) return hit.Key;
+        try { using var p = new Ping(); await p.SendPingAsync(ip, 500); } catch { }
+        arp = await ReadArpAsync();
+        hit = arp.FirstOrDefault(kv => kv.Value == ip);
+        return hit.Key;
+    }
+
+    /// <summary>Kratko "pingne" sve adrese u mreži, da se ARP tabela popuni (telefon odgovara na ARP i kad ne odgovara na ping).</summary>
+    public static async Task PingSweepAsync(int timeoutMs = 400)
+    {
+        using var gate = new SemaphoreSlim(256);
+        var tasks = NetFinder.LocalHosts().Select(async ip =>
+        {
+            await gate.WaitAsync();
+            try { using var p = new Ping(); await p.SendPingAsync(ip, timeoutMs); }
+            catch { }
+            finally { gate.Release(); }
+        }).ToList();
+        await Task.WhenAll(tasks);
+    }
+
+    /// <summary>Otvoreni TCP portovi na jednoj adresi. Wireless debugging koristi port iz opsega 32768–60999.</summary>
+    public static async Task<List<int>> OpenPortsAsync(IPAddress ip, int from = 32768, int to = 60999,
+        int timeoutMs = 300, int parallel = 600)
+    {
+        var open = new List<int>();
+        using var gate = new SemaphoreSlim(parallel);
+        var tasks = Enumerable.Range(from, to - from + 1).Select(async port =>
+        {
+            await gate.WaitAsync();
+            try
+            {
+                if (await NetFinder.PortOpenAsync(ip, port, timeoutMs))
+                    lock (open) open.Add(port);
+            }
+            finally { gate.Release(); }
+        }).ToList();
+        await Task.WhenAll(tasks);
+        open.Sort();
+        return open;
     }
 }

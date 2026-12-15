@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -23,6 +24,8 @@ public partial class MainWindow : Window
     TrayIcon? _tray;
     DateTime _nextAutoTry = DateTime.MinValue;
     DateTime _nextNetSearch = DateTime.MinValue;
+    bool _forceSearch;
+    readonly HashSet<string> _remembered = new();
 
     string Adb => _scrcpyDir != null && File.Exists(Path.Combine(_scrcpyDir, "adb.exe"))
         ? Path.Combine(_scrcpyDir, "adb.exe")
@@ -138,7 +141,11 @@ public partial class MainWindow : Window
         _serverStarted = false;
     }
 
-    void Status(string text) => StatusText.Text = text;
+    void Status(string text)
+    {
+        if (StatusText.Text != text) Log.Write(text);
+        StatusText.Text = text;
+    }
 
     // ---------- Pretraga telefona ----------
 
@@ -163,14 +170,26 @@ public partial class MainWindow : Window
 
             var found = await DeviceScanner.ScanAsync(Adb, _s);
 
-            // Omiljeni telefon nije vidljiv (mreža bez mDNS-a, nova IP adresa) → potraži ga na portu 5555
-            if (_s.FixedPort && ChkAutoConnect.IsChecked == true && _s.FavoriteKey != null && !ScrcpyRunning
-                && !found.Any(d => d.IsFavorite && d.State is "device" or "available")
-                && DateTime.UtcNow >= _nextNetSearch)
+            // Zapamti (MAC, IP, port) svaki povezan telefon — po tome ga kasnije nalazimo bez mDNS-a
+            foreach (var d in found.Where(d => d.State == "device" && d.Serial != null && !_remembered.Contains(d.Key)).ToList())
             {
+                _remembered.Add(d.Key);
+                await RememberPhoneAsync(d.Key, d.Name, d.Serial!);
+            }
+
+            // Poznat telefon nije vidljiv (mreža bez mDNS-a, nova IP adresa, novi port) → potraži ga.
+            // Ranije se tražio samo omiljeni i samo uz "Automatski poveži" — zato često nije nalazio ništa.
+            SeedKnownFromOldSettings();
+            if (!ScrcpyRunning && _s.Known.Count > 0 && (_forceSearch || DateTime.UtcNow >= _nextNetSearch)
+                && _s.Known.Keys.Any(k => !found.Any(d => d.Key == k && d.State is "device" or "available")))
+            {
+                _forceSearch = false;
                 _nextNetSearch = DateTime.UtcNow.AddSeconds(30);
-                if (await FindOnNetworkAsync(_s.FavoriteKey))
-                    found = await DeviceScanner.ScanAsync(Adb, _s);
+                bool hit = await FindKnownPhonesAsync(found);
+                if (!hit && _s.FixedPort && _s.FavoriteKey != null
+                    && !found.Any(d => d.IsFavorite && d.State is "device" or "available"))
+                    hit = await FindOnNetworkAsync(_s.FavoriteKey);
+                if (hit) found = await DeviceScanner.ScanAsync(Adb, _s);
             }
 
             UpdateList(found);
@@ -353,6 +372,109 @@ public partial class MainWindow : Window
         }
         Status("Prebacivanje na port 5555 nije uspelo — nastavljam preko obične veze.");
         return null;
+    }
+
+    // ---------- Poznati telefoni: nalaženje po MAC adresi ----------
+
+    /// <summary>Iz starih podešavanja (omiljeni + poslednja adresa) napravi prvi "poznat telefon".</summary>
+    void SeedKnownFromOldSettings()
+    {
+        if (_s.FavoriteKey == null || DeviceScanner.IsIpKey(_s.FavoriteKey) || _s.Known.ContainsKey(_s.FavoriteKey)) return;
+        var kp = new KnownPhone { Name = _s.Names.GetValueOrDefault(_s.FavoriteKey) };
+        var m = Regex.Match(_s.LastAddress ?? "", @"^(\d+\.\d+\.\d+\.\d+):(\d+)$");
+        if (m.Success) { kp.LastIp = m.Groups[1].Value; kp.LastPort = int.Parse(m.Groups[2].Value); }
+        _s.Known[_s.FavoriteKey] = kp;
+        _s.Save();
+    }
+
+    async Task RememberPhoneAsync(string key, string name, string serial)
+    {
+        if (DeviceScanner.IsIpKey(key)) return;
+        try
+        {
+            var ipm = Regex.Match(serial, @"^(\d+\.\d+\.\d+\.\d+):(\d+)$");
+            string? ip = ipm.Success ? ipm.Groups[1].Value : await Phone.WifiIpAsync(Adb, serial);
+            if (ip == null) return;
+            var kp = _s.Known.GetValueOrDefault(key) ?? new KnownPhone();
+            kp.Name = name;
+            kp.LastIp = ip;
+            if (ipm.Success) kp.LastPort = int.Parse(ipm.Groups[2].Value);
+            var mac = await MacFinder.MacOfAsync(ip);
+            if (mac != null) kp.Mac = mac;
+            _s.Known[key] = kp;
+            _s.Save();
+            Log.Write($"Zapamćen telefon {name} ({key}): IP {ip}, port {(kp.LastPort > 0 ? kp.LastPort : "?")}, MAC {kp.Mac ?? "?"}");
+        }
+        catch (Exception ex) { Log.Write("Pamćenje telefona nije uspelo: " + ex.Message); }
+    }
+
+    /// <summary>
+    /// Traži poznate telefone koji nisu u listi: MAC → IP (ARP tabela), pa na toj IP adresi
+    /// poslednji port, 5555 i na kraju ceo opseg portova Wireless debugginga.
+    /// </summary>
+    async Task<bool> FindKnownPhonesAsync(List<DeviceInfo> found)
+    {
+        bool any = false, swept = false;
+        Dictionary<string, string>? arp = null;
+
+        foreach (var (key, kp) in _s.Known.ToList())
+        {
+            if (found.Any(d => d.Key == key && d.State is "device" or "available")) continue;
+            string name = kp.Name ?? key;
+            string? ip = null;
+
+            if (kp.Mac != null)
+            {
+                arp ??= await MacFinder.ReadArpAsync();
+                if (!arp.TryGetValue(kp.Mac, out ip) && !swept)
+                {
+                    Status($"Tražim „{name}“ na mreži…");
+                    await MacFinder.PingSweepAsync();
+                    swept = true;
+                    arp = await MacFinder.ReadArpAsync();
+                    arp.TryGetValue(kp.Mac, out ip);
+                }
+            }
+            ip ??= kp.LastIp;
+            Log.Write($"Traženje „{name}“: MAC {kp.Mac ?? "?"} → IP {ip ?? "nije pronađena"}");
+            if (ip == null || !IPAddress.TryParse(ip, out var addr)) continue;
+
+            var ports = new List<int>();
+            foreach (var p in new[] { kp.LastPort, NetFinder.Port }.Where(p => p > 0).Distinct())
+                if (await NetFinder.PortOpenAsync(addr, p, 700)) ports.Add(p);
+
+            if (ports.Count == 0)
+            {
+                Status($"Tražim port Wireless debugginga na {ip}…");
+                ports = await MacFinder.OpenPortsAsync(addr);
+                Log.Write($"Otvoreni portovi na {ip}: {(ports.Count == 0 ? "nijedan" : string.Join(", ", ports))}");
+            }
+
+            foreach (var p in ports.Take(6))
+            {
+                var target = $"{ip}:{p}";
+                var r = await Proc.RunAsync(Adb, $"connect {target}", 6000);
+                Log.Write($"adb connect {target}: {r.Trim()}");
+                if (!r.Contains("connected to")) continue;
+
+                string? sn = null;
+                for (int i = 0; i < 3 && sn == null; i++)
+                {
+                    await Task.Delay(600);
+                    sn = await Phone.SerialNoAsync(Adb, target);
+                }
+                if (sn == key)
+                {
+                    kp.LastIp = ip; kp.LastPort = p; _s.Save();
+                    Status($"„{name}“ pronađen na {target}.");
+                    any = true;
+                    break;
+                }
+                if (!r.Contains("already")) await Proc.RunAsync(Adb, $"disconnect {target}", 5000);
+            }
+            if (!any) Status($"„{name}“ nije pronađen. Da li je na Wi-Fi-ju i da li je Wireless debugging uključen?");
+        }
+        return any;
     }
 
     /// <summary>Traži telefon sa datim serijskim brojem: prvo na poslednjoj adresi, pa na celoj mreži (port 5555).</summary>
@@ -629,7 +751,18 @@ public partial class MainWindow : Window
             Status("Prozor scrcpy-ja nije mogao da dobije fokus — klikni na njega i pritisni Alt+O.");
     }
 
-    async void BtnRefresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    async void BtnRefresh_Click(object sender, RoutedEventArgs e)
+    {
+        _forceSearch = true;
+        await RefreshAsync();
+    }
+
+    void BtnLog_Click(object sender, RoutedEventArgs e)
+    {
+        Log.Write("— dnevnik otvoren —");
+        try { Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true }); }
+        catch (Exception ex) { Status("Ne mogu da otvorim dnevnik: " + ex.Message); }
+    }
 
     async void BtnFavorite_Click(object sender, RoutedEventArgs e)
     {
