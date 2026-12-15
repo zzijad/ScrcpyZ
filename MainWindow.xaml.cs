@@ -285,6 +285,7 @@ public partial class MainWindow : Window
                 _remembered.Add(d.Key);
                 await RememberPhoneAsync(d.Key, d.Name, d.Serial!);
             }
+            foreach (var x in found) x.IsFavorite = x.Key == _s.FavoriteKey;
 
             // Poznat telefon nije vidljiv (mreža bez mDNS-a, nova IP adresa, novi port) → potraži ga.
             // Ranije se tražio samo omiljeni i samo uz "Automatski poveži" — zato često nije nalazio ništa.
@@ -512,6 +513,14 @@ public partial class MainWindow : Window
             var mac = await MacFinder.MacOfAsync(ip);
             if (mac != null) kp.Mac = mac;
             _s.Known[key] = kp;
+            // Prvi telefon sa kojim se ScrcpyZ poveže postaje omiljeni (ranije je zvezdica morala ručno,
+            // pa se telefon nikad nije povezivao sam)
+            if (_s.FavoriteKey == null)
+            {
+                _s.FavoriteKey = key;
+                Log.Write($"„{name}“ je postao omiljeni telefon (prvi povezani).");
+                _devices.Clear(); // osveži zvezdicu
+            }
             _s.Save();
             Log.Write($"Zapamćen telefon {name} ({key}): IP {ip}, port {(kp.LastPort > 0 ? kp.LastPort : "?")}, MAC {kp.Mac ?? "?"}");
         }

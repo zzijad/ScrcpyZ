@@ -1,4 +1,4 @@
-<Window x:Class="ScrcpyZ.PatternWindow"
+<Window TextOptions.TextFormattingMode="Display" UseLayoutRounding="True" x:Class="ScrcpyZ.PatternWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Šablon za otključavanje" Width="800" Height="700" MinWidth="720" MinHeight="620"

@@ -1,4 +1,4 @@
-<Window x:Class="ScrcpyZ.MainWindow"
+<Window TextOptions.TextFormattingMode="Display" UseLayoutRounding="True" x:Class="ScrcpyZ.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ScrcpyZ" Width="1000" Height="820" MinWidth="700" MinHeight="640"
