@@ -242,6 +242,9 @@ public static class DeviceScanner
 
     static readonly Dictionary<string, DateTime> Suspect = new();
 
+    /// <summary>Za prikaz koraka traženja: koliko je povezanih i koliko se oglašava preko mDNS-a.</summary>
+    public static int LastConnectedCount, LastMdnsCount;
+
     /// <summary>Beleži problem sa vezom; true kad problem traje duže od zadatog vremena.</summary>
     static bool Strike(string serial, TimeSpan grace)
     {
@@ -332,8 +335,11 @@ public static class DeviceScanner
                           .First())
             .ToList();
 
+        LastConnectedCount = result.Count(d => d.State == "device");
+
         // 2) Telefoni koji se oglašavaju na mreži (Wireless debugging uključen)
         var mdnsOut = await Proc.RunAsync(adb, "mdns services");
+        LastMdnsCount = mdnsOut.Split('\n').Count(l => MdnsLine.IsMatch(l.Trim()));
         foreach (var raw in mdnsOut.Split('\n'))
         {
             var m = MdnsLine.Match(raw.Trim());

@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -76,6 +77,111 @@ public partial class MainWindow : Window
         PinBox.Password = _s.Pin;
         if (_s.LockType == "pattern") RbPattern.IsChecked = true; else RbPin.IsChecked = true;
         UpdateLockUi();
+        SyncSegments();
+    }
+
+    // Rezolucija i kvalitet se biraju segmentnim dugmićima; vrednost se čuva u (skrivenim) TxtMaxSize/TxtBitrate
+    void SyncSegments()
+    {
+        foreach (var rb in new[] { RbRes0, RbRes1920, RbRes1280, RbRes1024 })
+            rb.IsChecked = (string)rb.Tag == TxtMaxSize.Text.Trim();
+        foreach (var rb in new[] { RbBr4, RbBr8, RbBr16 })
+            rb.IsChecked = (string)rb.Tag == TxtBitrate.Text.Trim();
+    }
+
+    void Res_Checked(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.RadioButton rb && TxtMaxSize != null) TxtMaxSize.Text = (string)rb.Tag;
+    }
+
+    void Bitrate_Checked(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.RadioButton rb && TxtBitrate != null) TxtBitrate.Text = (string)rb.Tag;
+    }
+
+    // ---------- Prikaz: glavni ekran / podešavanja ----------
+
+    void BtnSettings_Click(object sender, RoutedEventArgs e)
+    {
+        MainView.Visibility = Visibility.Collapsed;
+        SettingsView.Visibility = Visibility.Visible;
+    }
+
+    void BtnBack_Click(object sender, RoutedEventArgs e)
+    {
+        SaveOptions();
+        SettingsView.Visibility = Visibility.Collapsed;
+        MainView.Visibility = Visibility.Visible;
+    }
+
+    void BtnTrayNow_Click(object sender, RoutedEventArgs e) => HideToTray();
+
+    void BtnAdd_Click(object sender, RoutedEventArgs e)
+    {
+        if (BtnAdd.ContextMenu == null) return;
+        BtnAdd.ContextMenu.PlacementTarget = BtnAdd;
+        BtnAdd.ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        BtnAdd.ContextMenu.IsOpen = true;
+    }
+
+    void DeviceList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => UpdateHero();
+
+    static SolidColorBrush Hex(string hex) => (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
+
+    /// <summary>Glavna kartica prikazuje izabrani telefon.</summary>
+    void UpdateHero()
+    {
+        if (HeroName == null) return;
+        var d = DeviceList.SelectedItem as DeviceInfo;
+        if (d == null)
+        {
+            HeroName.Text = _s.Known.Count > 0 ? "Telefon nije pronađen" : "Nema telefona";
+            StarBtn.Visibility = Visibility.Collapsed;
+            SetPill("#F1F5F9", "#94A3B8", "#475569", "Uključi Wireless debugging na telefonu (ista Wi-Fi mreža)");
+            BtnConnect.IsEnabled = false;
+            return;
+        }
+        HeroName.Text = d.Name;
+        StarBtn.Visibility = Visibility.Visible;
+        StarBtn.Content = d.IsFavorite ? "\uE735" : "\uE734"; // pun / prazan
+        string where = (d.IsUsb ? "USB" : "Wi-Fi") + (d.AddressText.Length > 0 && !d.IsUsb ? " · " + d.AddressText : "");
+        switch (d.State)
+        {
+            case "device": SetPill("#ECFDF5", "#10B981", "#065F46", "Povezan preko " + where); break;
+            case "available": SetPill("#EEF4FF", "#3B82F6", "#1E40AF", "Dostupan · " + where); break;
+            case "unauthorized": SetPill("#FFFBEB", "#F59E0B", "#92400E", "Potvrdi „Allow USB debugging“ na telefonu"); break;
+            default: SetPill("#F1F5F9", "#94A3B8", "#475569", d.StatusText + " · " + where); break;
+        }
+        BtnConnect.IsEnabled = !_launching;
+    }
+
+    void SetPill(string bg, string dot, string fg, string text)
+    {
+        HeroPill.Background = Hex(bg);
+        HeroDot.Fill = Hex(dot);
+        HeroStatus.Foreground = Hex(fg);
+        HeroStatus.Text = text;
+    }
+
+    enum Step { Idle, Run, Ok, Fail }
+
+    /// <summary>Kartica "Traženje telefona": stanje jednog od 4 koraka.</summary>
+    void SetStep(int i, Step st, string note)
+    {
+        var dots = new[] { StepDot0, StepDot1, StepDot2, StepDot3 };
+        var marks = new[] { StepMark0, StepMark1, StepMark2, StepMark3 };
+        var notes = new[] { StepNote0, StepNote1, StepNote2, StepNote3 };
+        var (bg, fg, mark) = st switch
+        {
+            Step.Ok => ("#ECFDF5", "#047857", "✓"),
+            Step.Fail => ("#FEF2F2", "#B91C1C", "×"),
+            Step.Run => ("#EEF4FF", "#2563EB", "…"),
+            _ => ("#F1F5F9", "#64748B", (i + 1).ToString())
+        };
+        dots[i].Background = Hex(bg);
+        marks[i].Foreground = Hex(fg);
+        marks[i].Text = mark;
+        notes[i].Text = note;
     }
 
     void UpdateLockUi()
@@ -169,6 +275,9 @@ public partial class MainWindow : Window
             }
 
             var found = await DeviceScanner.ScanAsync(Adb, _s);
+            int nc = DeviceScanner.LastConnectedCount, nm = DeviceScanner.LastMdnsCount;
+            SetStep(0, nc > 0 ? Step.Ok : Step.Idle, nc > 0 ? $"{nc} povezano" : "nijedan");
+            SetStep(1, nm > 0 ? Step.Ok : Step.Fail, nm > 0 ? $"{nm} na mreži" : "ništa (mreža ga blokira?)");
 
             // Zapamti (MAC, IP, port) svaki povezan telefon — po tome ga kasnije nalazimo bez mDNS-a
             foreach (var d in found.Where(d => d.State == "device" && d.Serial != null && !_remembered.Contains(d.Key)).ToList())
@@ -241,6 +350,7 @@ public partial class MainWindow : Window
             _devices.FirstOrDefault(d => d.Key == selKey)
             ?? _devices.FirstOrDefault(d => d.IsFavorite)
             ?? _devices.FirstOrDefault();
+        UpdateHero();
     }
 
     // ---------- Povezivanje i pokretanje ----------
@@ -323,7 +433,7 @@ public partial class MainWindow : Window
         finally
         {
             _launching = false;
-            BtnConnect.IsEnabled = true;
+            UpdateHero();
             if (auto && !started)
             {
                 // automatsko povezivanje nije uspelo — probaj ponovo za 20 s (ranije je odustajao zauvek)
@@ -416,6 +526,9 @@ public partial class MainWindow : Window
     {
         bool any = false, swept = false;
         Dictionary<string, string>? arp = null;
+        var started = DateTime.Now;
+        SetStep(2, Step.Run, "tražim…");
+        SetStep(3, Step.Idle, "");
 
         foreach (var (key, kp) in _s.Known.ToList())
         {
@@ -437,7 +550,13 @@ public partial class MainWindow : Window
             }
             ip ??= kp.LastIp;
             Log.Write($"Traženje „{name}“: MAC {kp.Mac ?? "?"} → IP {ip ?? "nije pronađena"}");
-            if (ip == null || !IPAddress.TryParse(ip, out var addr)) continue;
+            if (ip == null || !IPAddress.TryParse(ip, out var addr))
+            {
+                SetStep(2, Step.Fail, kp.Mac == null ? "MAC još nije poznat" : "nije na mreži");
+                continue;
+            }
+            SetStep(2, Step.Ok, ip);
+            SetStep(3, Step.Run, "tražim port…");
 
             var ports = new List<int>();
             foreach (var p in new[] { kp.LastPort, NetFinder.Port }.Where(p => p > 0).Distinct())
@@ -465,6 +584,7 @@ public partial class MainWindow : Window
                 }
                 if (sn == key)
                 {
+                    SetStep(3, Step.Ok, p.ToString());
                     kp.LastIp = ip; kp.LastPort = p; _s.Save();
                     Status($"„{name}“ pronađen na {target}.");
                     any = true;
@@ -472,8 +592,13 @@ public partial class MainWindow : Window
                 }
                 if (!r.Contains("already")) await Proc.RunAsync(Adb, $"disconnect {target}", 5000);
             }
-            if (!any) Status($"„{name}“ nije pronađen. Da li je na Wi-Fi-ju i da li je Wireless debugging uključen?");
+            if (!any)
+            {
+                SetStep(3, Step.Fail, ports.Count == 0 ? "nijedan otvoren" : "nije adb");
+                Status($"„{name}“ nije pronađen. Da li je na Wi-Fi-ju i da li je Wireless debugging uključen?");
+            }
         }
+        SearchInfo.Text = $"poslednja pretraga {started:HH:mm} · {(int)(DateTime.Now - started).TotalSeconds} s";
         return any;
     }
 
