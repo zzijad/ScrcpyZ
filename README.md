@@ -39,10 +39,13 @@ Kada se otvori prozor scrcpy-ja, ScrcpyZ se skloni u tray (pored sata). Isto se 
 - Kad se scrcpy zatvori, ScrcpyZ se sam vrati na ekran.
 - Isključuje se opcijom „Posle povezivanja idi u tray“.
 
-## Mreže bez mDNS-a (1.7)
-Neke mreže (škola, posao) ne propuštaju „oglašavanje“ uređaja (mDNS), pa ScrcpyZ ne vidi telefon i ne zna njegovu novu IP adresu.
-Opcija **„Stalni port 5555“** (uključena po defaultu) to rešava:
-- pri povezivanju ScrcpyZ prebaci telefon na port 5555 (`adb tcpip 5555`); port ostaje isti do restarta telefona,
-- kad omiljeni telefon nije u listi, ScrcpyZ proveri poslednju adresu, a zatim celu lokalnu mrežu na portu 5555 i po serijskom broju pronađe svoj telefon.
+## Kako ScrcpyZ nalazi telefon (2.1)
+1. telefoni koje adb već vidi (USB, Wi-Fi),
+2. mDNS (Wireless debugging se „oglašava“ na mreži),
+3. poznati telefon po **MAC adresi** → nova IP adresa (ARP tabela),
+4. na toj adresi poslednji port, pa ceo opseg portova Wireless debugginga.
 
-Posle restarta telefona jednom klikni **„Poveži na adresu…“** i upiši IP:port iz Wireless debugging na telefonu.
+Radi i na mrežama koje blokiraju mDNS (škola, posao), posle promene IP adrese i posle restarta telefona.
+Prvi put telefon treba povezati jednom (Poveži ili „Poveži na adresu…“) da bi ScrcpyZ zapamtio njegovu MAC adresu.
+Pre pokretanja scrcpy-ja proverava se da telefon stvarno odgovara; mrtva veza se obnavlja ili se telefon traži ponovo.
+Šta je pokušano piše u dnevniku (dugme „Dnevnik“, `%AppData%\ScrcpyZ\log.txt`).

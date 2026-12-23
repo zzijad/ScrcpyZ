@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     DateTime _nextAutoTry = DateTime.MinValue;
     DateTime _nextNetSearch = DateTime.MinValue;
     bool _forceSearch;
+    DateTime _lastRetry = DateTime.MinValue;
     readonly HashSet<string> _remembered = new();
 
     string Adb => _scrcpyDir != null && File.Exists(Path.Combine(_scrcpyDir, "adb.exe"))
@@ -73,7 +74,6 @@ public partial class MainWindow : Window
         ChkAutoRefresh.IsChecked = _s.AutoRefresh;
         ChkAutoUnlock.IsChecked = _s.AutoUnlock;
         ChkTray.IsChecked = _s.TrayAfterConnect;
-        ChkFixedPort.IsChecked = _s.FixedPort;
         PinBox.Password = _s.Pin;
         if (_s.LockType == "pattern") RbPattern.IsChecked = true; else RbPin.IsChecked = true;
         UpdateLockUi();
@@ -232,7 +232,6 @@ public partial class MainWindow : Window
         _s.AutoRefresh = ChkAutoRefresh.IsChecked == true;
         _s.AutoUnlock = ChkAutoUnlock.IsChecked == true;
         _s.TrayAfterConnect = ChkTray.IsChecked == true;
-        _s.FixedPort = ChkFixedPort.IsChecked == true;
         _s.Pin = PinBox.Password;
         _s.LockType = RbPattern.IsChecked == true ? "pattern" : "pin";
         _s.Save();
@@ -296,9 +295,6 @@ public partial class MainWindow : Window
                 _forceSearch = false;
                 _nextNetSearch = DateTime.UtcNow.AddSeconds(30);
                 bool hit = await FindKnownPhonesAsync(found);
-                if (!hit && _s.FixedPort && _s.FavoriteKey != null
-                    && !found.Any(d => d.IsFavorite && d.State is "device" or "available"))
-                    hit = await FindOnNetworkAsync(_s.FavoriteKey);
                 if (hit) found = await DeviceScanner.ScanAsync(Adb, _s);
             }
 
@@ -383,6 +379,46 @@ public partial class MainWindow : Window
         return null;
     }
 
+    static readonly Regex IpPort = new(@"^\d+\.\d+\.\d+\.\d+:\d+$");
+
+    /// <summary>
+    /// Proverava da telefon odgovara (adb get-state = device). Mrtvu IP vezu prvo obnovi, a ako ni to ne pomogne,
+    /// potraži telefon ponovo (nova IP adresa ili port). Vraća serial koji radi, ili null.
+    /// </summary>
+    async Task<string?> ReadyAsync(DeviceInfo d, string serial)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            var st = (await Proc.RunAsync(Adb, $"-s {serial} get-state", 4000)).Trim();
+            if (st == "device") return serial;
+            Log.Write($"{serial}: stanje „{st}“ (pokušaj {i + 1})");
+            if (i == 1 && IpPort.IsMatch(serial))
+            {
+                Status($"Obnavljam vezu sa „{d.Name}“…");
+                await Proc.RunAsync(Adb, $"disconnect {serial}", 4000);
+                await Proc.RunAsync(Adb, $"connect {serial}", 8000);
+            }
+            await Task.Delay(700);
+        }
+
+        // Stara adresa ne radi → traži telefon iznova (MAC → IP → port)
+        if (!d.IsUsb && _s.Known.TryGetValue(d.Key, out var kp))
+        {
+            Status($"„{d.Name}“ ne odgovara na {serial} — tražim ga ponovo…");
+            await Proc.RunAsync(Adb, $"disconnect {serial}", 4000);
+            kp.LastPort = 0; // stari port je mrtav — ne pokušavaj ga prvog
+            var others = (await DeviceScanner.ScanAsync(Adb, _s)).Where(x => x.Key != d.Key).ToList();
+            if (await FindKnownPhonesAsync(others) && kp.LastIp != null && kp.LastPort > 0)
+            {
+                var fresh = $"{kp.LastIp}:{kp.LastPort}";
+                var st = (await Proc.RunAsync(Adb, $"-s {fresh} get-state", 4000)).Trim();
+                if (st == "device") return fresh;
+            }
+        }
+        Status($"„{d.Name}“ ne odgovara. Da li je telefon na Wi-Fi-ju i da li je Wireless debugging uključen?");
+        return null;
+    }
+
     async Task ConnectAndLaunchAsync(DeviceInfo d, bool auto = false)
     {
         if (_launching) return;
@@ -417,8 +453,10 @@ public partial class MainWindow : Window
             var serial = await EnsureConnectedAsync(d);
             if (serial == null) return;
 
-            if (_s.FixedPort && !d.IsUsb)
-                serial = await SwitchToFixedPortAsync(serial, d.Key) ?? serial;
+            // Telefon mora stvarno da odgovara: adb ume da drži mrtvu vezu (stara IP/port) kao "povezan",
+            // pa je scrcpy padao sa "state=offline".
+            serial = await ReadyAsync(d, serial);
+            if (serial == null) return;
 
             if (_s.AutoUnlock)
             {
@@ -443,46 +481,6 @@ public partial class MainWindow : Window
             }
         }
         await RefreshAsync();
-    }
-
-    // ---------- Stalni port 5555 (mreže bez mDNS-a) ----------
-
-    /// <summary>
-    /// Prebacuje telefon na port 5555 (adb tcpip). Port onda ostaje isti do restarta telefona,
-    /// pa ScrcpyZ može da ga pronađe i kad dobije novu IP adresu. Vraća novi serial ili null.
-    /// </summary>
-    async Task<string?> SwitchToFixedPortAsync(string serial, string key)
-    {
-        if (serial.EndsWith(":" + NetFinder.Port))
-        {
-            _s.LastAddress = serial; _s.Save();
-            return serial;
-        }
-
-        var ip = await Phone.WifiIpAsync(Adb, serial);
-        if (ip == null) return null;
-        var addr = $"{ip}:{NetFinder.Port}";
-
-        // Možda je već na 5555 (npr. posle ranijeg povezivanja)
-        if (!await NetFinder.IsOpenAsync(addr))
-        {
-            Status("Prebacujem telefon na stalni port 5555…");
-            await Proc.RunAsync(Adb, $"-s {serial} tcpip {NetFinder.Port}", 8000);
-        }
-
-        for (int i = 0; i < 10; i++)
-        {
-            await Task.Delay(1000);
-            var r = await Proc.RunAsync(Adb, $"connect {addr}", 5000);
-            if (r.Contains("connected to"))
-            {
-                if (await Phone.SerialNoAsync(Adb, addr) is { } sn && sn != key) break; // nije isti telefon
-                _s.LastAddress = addr; _s.Save();
-                return addr;
-            }
-        }
-        Status("Prebacivanje na port 5555 nije uspelo — nastavljam preko obične veze.");
-        return null;
     }
 
     // ---------- Poznati telefoni: nalaženje po MAC adresi ----------
@@ -567,43 +565,31 @@ public partial class MainWindow : Window
             SetStep(2, Step.Ok, ip);
             SetStep(3, Step.Run, "tražim port…");
 
-            var ports = new List<int>();
+            // 1) brzo: poslednji port i 5555; 2) ako ništa od toga nije adb ovog telefona → ceo opseg portova
+            var tried = new HashSet<int>();
+            var quick = new List<int>();
             foreach (var p in new[] { kp.LastPort, NetFinder.Port }.Where(p => p > 0).Distinct())
-                if (await NetFinder.PortOpenAsync(addr, p, 700)) ports.Add(p);
+                if (await NetFinder.PortOpenAsync(addr, p, 700)) quick.Add(p);
 
-            if (ports.Count == 0)
+            int? hitPort = await TryPortsAsync(ip, quick, key, tried);
+            if (hitPort == null)
             {
                 Status($"Tražim port Wireless debugginga na {ip}…");
-                ports = await MacFinder.OpenPortsAsync(addr);
-                Log.Write($"Otvoreni portovi na {ip}: {(ports.Count == 0 ? "nijedan" : string.Join(", ", ports))}");
+                var all = await MacFinder.OpenPortsAsync(addr);
+                Log.Write($"Otvoreni portovi na {ip}: {(all.Count == 0 ? "nijedan" : string.Join(", ", all))}");
+                hitPort = await TryPortsAsync(ip, all.Where(x => !tried.Contains(x)).Take(6).ToList(), key, tried);
             }
 
-            foreach (var p in ports.Take(6))
+            if (hitPort is int hp)
             {
-                var target = $"{ip}:{p}";
-                var r = await Proc.RunAsync(Adb, $"connect {target}", 6000);
-                Log.Write($"adb connect {target}: {r.Trim()}");
-                if (!r.Contains("connected to")) continue;
-
-                string? sn = null;
-                for (int i = 0; i < 3 && sn == null; i++)
-                {
-                    await Task.Delay(600);
-                    sn = await Phone.SerialNoAsync(Adb, target);
-                }
-                if (sn == key)
-                {
-                    SetStep(3, Step.Ok, p.ToString());
-                    kp.LastIp = ip; kp.LastPort = p; _s.Save();
-                    Status($"„{name}“ pronađen na {target}.");
-                    any = true;
-                    break;
-                }
-                if (!r.Contains("already")) await Proc.RunAsync(Adb, $"disconnect {target}", 5000);
+                SetStep(3, Step.Ok, hp.ToString());
+                kp.LastIp = ip; kp.LastPort = hp; _s.Save();
+                Status($"„{name}“ pronađen na {ip}:{hp}.");
+                any = true;
             }
-            if (!any)
+            else
             {
-                SetStep(3, Step.Fail, ports.Count == 0 ? "nijedan otvoren" : "nije adb");
+                SetStep(3, Step.Fail, tried.Count == 0 ? "nijedan otvoren" : "nije adb");
                 Status($"„{name}“ nije pronađen. Da li je na Wi-Fi-ju i da li je Wireless debugging uključen?");
             }
         }
@@ -611,35 +597,28 @@ public partial class MainWindow : Window
         return any;
     }
 
-    /// <summary>Traži telefon sa datim serijskim brojem: prvo na poslednjoj adresi, pa na celoj mreži (port 5555).</summary>
-    async Task<bool> FindOnNetworkAsync(string key)
+    /// <summary>Pokušava adb connect na date portove; vraća port na kom je telefon sa tim serijskim brojem.</summary>
+    async Task<int?> TryPortsAsync(string ip, List<int> ports, string key, HashSet<int> tried)
     {
-        var candidates = new List<string>();
-        if (_s.LastAddress != null && await NetFinder.IsOpenAsync(_s.LastAddress))
-            candidates.Add(_s.LastAddress);
-
-        if (candidates.Count == 0)
+        foreach (var p in ports)
         {
-            Status("Tražim telefon na mreži (port 5555)…");
-            candidates = await NetFinder.ScanAsync();
-            if (_s.LastAddress != null && candidates.Remove(_s.LastAddress)) candidates.Insert(0, _s.LastAddress);
-        }
-
-        foreach (var addr in candidates)
-        {
-            var r = await Proc.RunAsync(Adb, $"connect {addr}", 5000);
+            tried.Add(p);
+            var target = $"{ip}:{p}";
+            var r = await Proc.RunAsync(Adb, $"connect {target}", 6000);
+            Log.Write($"adb connect {target}: {r.Trim()}");
             if (!r.Contains("connected to")) continue;
-            await Task.Delay(500);
-            var sn = await Phone.SerialNoAsync(Adb, addr);
-            if (sn == key)
+
+            string? sn = null;
+            for (int i = 0; i < 3 && sn == null; i++)
             {
-                _s.LastAddress = addr; _s.Save();
-                Status($"Telefon pronađen na {addr}.");
-                return true;
+                await Task.Delay(600);
+                sn = await Phone.SerialNoAsync(Adb, target);
             }
-            if (!r.Contains("already")) await Proc.RunAsync(Adb, $"disconnect {addr}", 5000); // tuđi uređaj
+            if (sn == key) return p;
+            // tuđi uređaj ili mrtva/neodobrena veza (npr. stari port 5555) — prekini je
+            if (sn == null || !r.Contains("already")) await Proc.RunAsync(Adb, $"disconnect {target}", 5000);
         }
-        return false;
+        return null;
     }
 
     async void BtnAddress_Click(object sender, RoutedEventArgs e)
@@ -732,6 +711,19 @@ public partial class MainWindow : Window
                 string text;
                 lock (log) text = string.Join(Environment.NewLine,
                     log.ToString().Split(Environment.NewLine).TakeLast(15));
+                Log.Write("scrcpy greška: " + text.Replace(Environment.NewLine, " | "));
+                bool deadLink = text.Contains("offline") || text.Contains("could not be connected")
+                                || text.Contains("not found");
+                if (deadLink && _scrcpy == p && DateTime.UtcNow - _lastRetry > TimeSpan.FromMinutes(1))
+                {
+                    _lastRetry = DateTime.UtcNow;
+                    Status($"Veza sa „{name}“ nije radila — povezujem ponovo…");
+                    await Proc.RunAsync(Adb, $"disconnect {serial}", 4000);
+                    _forceSearch = true;
+                    await RefreshAsync();
+                    var again = _devices.FirstOrDefault(x => x.Key == key);
+                    if (again != null) { await ConnectAndLaunchAsync(again); return; }
+                }
                 MessageBox.Show(this, "scrcpy se zatvorio sa greškom:\n\n" + text, "ScrcpyZ",
                     MessageBoxButton.OK, MessageBoxImage.Error);
                 Status("scrcpy se zatvorio sa greškom.");

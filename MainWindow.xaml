@@ -255,8 +255,6 @@
                                           Tag="čim se telefon pojavi"/>
                                 <CheckBox x:Name="ChkAutoRefresh" Style="{StaticResource Switch}" Content="Automatski osvežavaj"
                                           Tag="na svakih 5 s; poznate telefone traži i po MAC adresi"/>
-                                <CheckBox x:Name="ChkFixedPort" Style="{StaticResource Switch}" Content="Stalni port 5555"
-                                          Tag="pri povezivanju prebaci telefon na 5555 (do restarta)"/>
                                 <CheckBox x:Name="ChkTray" Style="{StaticResource Switch}" Content="Posle povezivanja idi u tray"
                                           Tag="klik na ikonu vraća prozor"/>
                             </StackPanel>
